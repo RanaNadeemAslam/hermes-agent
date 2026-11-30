@@ -541,15 +541,17 @@ class TeamsAdapter(BasePlatformAdapter):
 
     async def _on_message(self, ctx: ActivityContext[MessageActivity]) -> None:
         activity = ctx.activity
+        msg_id = getattr(activity, "id", None)
         # Teams writes the bot's conversation identity as ``28:<app id>`` (activity.recipient) while
         # App.id is the bare app id — accept both when deciding "is this us".
         recipient_id = getattr(getattr(activity, "recipient", None), "id", None)
         bot_ids = {i for i in (self._app.id if self._app else None, recipient_id) if isinstance(i, str) and i}
         bot_ids |= {f"28:{i}" for i in tuple(bot_ids) if not i.startswith("28:")}
         if getattr(activity.from_, "id", None) in bot_ids:
+            logger.info("[teams] Dropping self-authored inbound message (msg=%s)", msg_id)
             return
-        msg_id = getattr(activity, "id", None)
         if msg_id and self._dedup.is_duplicate(msg_id):
+            logger.info("[teams] Dropping duplicate inbound message (msg=%s)", msg_id)
             return
         conv = activity.conversation
         conv_id = getattr(conv, "id", None)
@@ -561,8 +563,11 @@ class TeamsAdapter(BasePlatformAdapter):
             # @mention the bot or reply to one of its own messages; drop the rest BEFORE the
             # attachment loop so a gated post never downloads anything onto the host.
             if not self._activity_mentions_bot(activity, bot_ids, text) and getattr(activity, "reply_to_id", None) not in self._sent_ids:
-                logger.debug("[teams] Dropping non-personal message without a bot mention (chat=%s, msg=%s)", conv_id, msg_id)
+                logger.info("[teams] Dropping non-personal message without a bot mention (chat=%s, msg=%s)", conv_id, msg_id)
                 return
+        # IDs/stage only: do not put message bodies, attachment URLs or credentials in logs.
+        # Passing this gate is not sender authorization or proof the agent answered.
+        logger.info("[teams] Passed mention gate (chat=%s, msg=%s)", conv_id, msg_id)
         if "<at>" in text:  # strip the <at>BotName</at> tags Teams prepends for @mentions
             text = re.sub(r"<at>[^<]*</at>\s*", "", text).strip()
         from_account = activity.from_
@@ -583,6 +588,7 @@ class TeamsAdapter(BasePlatformAdapter):
         media: list = [m for m in [await self._cache_attachment(a) for a in attachments] if m]
         media_kinds = [kind for _, _, kind in media]  # media items are (path, media_type, kind)
         msg_type = next((t for kind, t in _MEDIA_KIND_PRECEDENCE if kind in media_kinds), MessageType.TEXT)
+        logger.info("[teams] Forwarding inbound message to gateway (chat=%s, msg=%s)", conv_id, msg_id)
         await self.handle_message(MessageEvent(
             text=text, source=source, message_type=msg_type, message_id=msg_id,
             media_urls=[path for path, _, _ in media], media_types=[mt for _, mt, _ in media]))

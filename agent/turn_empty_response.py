@@ -38,12 +38,40 @@ NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
 # turn already leaves in the transcript (gateway.response_filters.LIVE_GATEWAY_SILENT_MARKERS).
 MACHINERY_NO_REPLY_ROW = "[SILENT]"
 
+# Recovery must not turn a producer notice into a demand for a human-facing reply.
+# Keep required continuation and due reports, but allow a deliberate no-change exit.
+_MACHINERY_RECOVERY_NUDGE = (
+    "[System: Continue processing this background notification and complete any remaining "
+    "required actions. Send a visible update only for a meaningful outcome, a new blocker, "
+    "a requested status, or a due/promised checkpoint. If there is nothing new to report "
+    "and no checkpoint is due, finish with [SILENT]. Do not repeat unchanged status.]"
+)
+
+
+def _is_machinery_recovery_row(message: dict[str, Any]) -> bool:
+    metadata = message.get("display_metadata")
+    return (
+        message.get("role") == "user"
+        and message.get("display_kind") == "hidden"
+        and isinstance(metadata, dict)
+        and metadata.get("recovery_for") in _MACHINERY_DISPLAY_KINDS
+    )
+
 
 def _latest_user_display_kind(messages: list[dict[str, Any]]) -> str | None:
     for msg in reversed(messages):
         if isinstance(msg, dict) and msg.get("role") == "user":
+            if _is_machinery_recovery_row(msg):
+                continue
             return msg.get("display_kind")
     return None
+
+
+def recovery_retry_hint(messages: list[dict[str, Any]], human_hint: str) -> str:
+    """Select recovery by trusted turn metadata, never notification-looking user text."""
+    if _latest_user_display_kind(messages) in _MACHINERY_DISPLAY_KINDS:
+        return _MACHINERY_RECOVERY_NUDGE
+    return human_hint
 
 
 def _notification_turn_without_tool_round(messages: list[dict[str, Any]]) -> bool:
@@ -51,10 +79,13 @@ def _notification_turn_without_tool_round(messages: list[dict[str, Any]]) -> boo
 
     Scans back to the turn's user row: a ``tool`` row first means the model already
     acted on the notice (mid-task, keeps the full empty-response ladder), and any
-    other user row (a steer, a recovery nudge) is the message the model is answering.
+    other user row (such as a steer) is the message the model is answering. Hidden
+    machinery recovery rows do not start a new turn or erase earlier tool work.
     """
     for msg in reversed(messages):
         if not isinstance(msg, dict):
+            continue
+        if _is_machinery_recovery_row(msg):
             continue
         if msg.get("role") == "tool":
             return False
@@ -329,7 +360,7 @@ def recover_empty_response(
         agent._last_content_tools_all_housekeeping = False
         logger.info("Empty response after tool calls — nudging model " "to continue processing")
         agent._buffer_diagnostic_status("⚠️ Model returned empty after tool calls — " "nudging to continue")
-        agent._empty_response_retry_hint = _EMPTY_TOOL_RESPONSE_NUDGE
+        agent._empty_response_retry_hint = recovery_retry_hint(messages, _EMPTY_TOOL_RESPONSE_NUDGE)
         final_response = None
         return _verdict("continue")
 
@@ -350,7 +381,7 @@ def recover_empty_response(
         agent._buffer_diagnostic_status(
             f"↻ Thinking-only response — requesting completion ({agent._thinking_prefill_retries}/2)"
         )
-        agent._empty_response_retry_hint = _CODEX_INCOMPLETE_NUDGE
+        agent._empty_response_retry_hint = recovery_retry_hint(messages, _CODEX_INCOMPLETE_NUDGE)
         final_response = None
         return _verdict("continue")
 

@@ -1219,9 +1219,12 @@ def drop_thinking_only_and_merge_users(
     reasoning-only interims and a tool result rather than next to the user's message."""
     if not messages:
         return messages
+    from agent.turn_empty_response import _MACHINERY_RECOVERY_NUDGE
+
     kept = [
         m for m in messages
-        if not (drop_nudge_marker is not None and m.get("role") == "user" and m.get("content") == drop_nudge_marker)
+        if not (drop_nudge_marker is not None and m.get("role") == "user"
+                and m.get("content") in (drop_nudge_marker, _MACHINERY_RECOVERY_NUDGE))
         and not _ra().AIAgent._is_thinking_only_assistant(m, drop_codex_reasoning_items=drop_codex_reasoning_items)
     ]
     dropped = len(messages) - len(kept)

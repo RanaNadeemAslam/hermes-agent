@@ -709,11 +709,17 @@ def finalize_turn(
 
     # Sibling producers (``turn_recovery``, ``codex_runtime``) return ``completed=False`` for an
     # interrupted turn; the gateway stream gate and the API run status rely on that contract.
+    from agent.turn_empty_response import NOTIFICATION_NO_REPLY_EXIT
+
     completed = (
         final_response is not None
         and not failed
         and not interrupted
-        and (api_call_count < agent.max_iterations or str(_turn_exit_reason).startswith("text_response("))
+        and (
+            api_call_count < agent.max_iterations
+            or str(_turn_exit_reason).startswith("text_response(")
+            or _turn_exit_reason == NOTIFICATION_NO_REPLY_EXIT
+        )
     )
 
     _rollback_interrupted_preflight_display(agent, interrupted)
