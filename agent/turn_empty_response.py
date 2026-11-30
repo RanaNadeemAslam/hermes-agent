@@ -38,12 +38,28 @@ NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
 # turn already leaves in the transcript (gateway.response_filters.LIVE_GATEWAY_SILENT_MARKERS).
 MACHINERY_NO_REPLY_ROW = "[SILENT]"
 
+# Recovery must not turn a producer notice into a demand for a human-facing reply.
+# Keep required continuation and due reports, but allow a deliberate no-change exit.
+_MACHINERY_RECOVERY_NUDGE = (
+    "[System: Continue processing this background notification and complete any remaining "
+    "required actions. Send a visible update only for a meaningful outcome, a new blocker, "
+    "a requested status, or a due/promised checkpoint. If there is nothing new to report "
+    "and no checkpoint is due, finish with [SILENT]. Do not repeat unchanged status.]"
+)
+
 
 def _latest_user_display_kind(messages: list[dict[str, Any]]) -> str | None:
     for msg in reversed(messages):
         if isinstance(msg, dict) and msg.get("role") == "user":
             return msg.get("display_kind")
     return None
+
+
+def recovery_retry_hint(messages: list[dict[str, Any]], human_hint: str) -> str:
+    """Select recovery by trusted turn metadata, never notification-looking user text."""
+    if _latest_user_display_kind(messages) in _MACHINERY_DISPLAY_KINDS:
+        return _MACHINERY_RECOVERY_NUDGE
+    return human_hint
 
 
 def _notification_turn_without_tool_round(messages: list[dict[str, Any]]) -> bool:
@@ -329,7 +345,7 @@ def recover_empty_response(
         agent._last_content_tools_all_housekeeping = False
         logger.info("Empty response after tool calls — nudging model " "to continue processing")
         agent._buffer_diagnostic_status("⚠️ Model returned empty after tool calls — " "nudging to continue")
-        agent._empty_response_retry_hint = _EMPTY_TOOL_RESPONSE_NUDGE
+        agent._empty_response_retry_hint = recovery_retry_hint(messages, _EMPTY_TOOL_RESPONSE_NUDGE)
         final_response = None
         return _verdict("continue")
 
@@ -350,7 +366,7 @@ def recover_empty_response(
         agent._buffer_diagnostic_status(
             f"↻ Thinking-only response — requesting completion ({agent._thinking_prefill_retries}/2)"
         )
-        agent._empty_response_retry_hint = _CODEX_INCOMPLETE_NUDGE
+        agent._empty_response_retry_hint = recovery_retry_hint(messages, _CODEX_INCOMPLETE_NUDGE)
         final_response = None
         return _verdict("continue")
 

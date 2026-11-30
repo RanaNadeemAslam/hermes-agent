@@ -326,9 +326,9 @@ class TestNotificationQuietExit:
         assert verdict.turn_exit_reason != ter.NOTIFICATION_NO_REPLY_EXIT
         # Post-tool nudge fired: verdict is "continue" and the nudge rides the next request only.
         assert verdict.action == "continue"
-        from agent.conversation_loop import _EMPTY_TOOL_RESPONSE_NUDGE
+        from agent.turn_empty_response import _MACHINERY_RECOVERY_NUDGE
 
-        assert agent._empty_response_retry_hint == _EMPTY_TOOL_RESPONSE_NUDGE
+        assert agent._empty_response_retry_hint == _MACHINERY_RECOVERY_NUDGE
         assert len(messages) == 3
 
 
