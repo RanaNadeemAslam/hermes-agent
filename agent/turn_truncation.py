@@ -676,11 +676,12 @@ def continue_codex_incomplete(
                 )
                 # Alternation guard: the nudge may only follow an assistant row.
                 if not _already_nudged and _last_msg.get("role") == "assistant":
-                    nudge = {"role": "user", "content": retry_hint}
+                    nudge: dict[str, Any] = {"role": "user", "content": retry_hint}
                     if machinery_kind:
-                        # Preserve the producer origin: a recovery row is not a new human
-                        # request. A later real user/steer still starts an ordinary turn.
-                        nudge["display_kind"] = machinery_kind
+                        # Keep scaffolding out of client completion cards. The separate
+                        # stamp preserves origin without starting a fresh tool-free turn.
+                        nudge["display_kind"] = "hidden"
+                        nudge["display_metadata"] = {"recovery_for": machinery_kind}
                     append_message(messages, nudge)
         if not interim_has_content and _codex_finish_reason(response) == "incomplete":
             agent._ephemeral_reasoning_off = True

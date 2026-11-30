@@ -48,9 +48,21 @@ _MACHINERY_RECOVERY_NUDGE = (
 )
 
 
+def _is_machinery_recovery_row(message: dict[str, Any]) -> bool:
+    metadata = message.get("display_metadata")
+    return (
+        message.get("role") == "user"
+        and message.get("display_kind") == "hidden"
+        and isinstance(metadata, dict)
+        and metadata.get("recovery_for") in _MACHINERY_DISPLAY_KINDS
+    )
+
+
 def _latest_user_display_kind(messages: list[dict[str, Any]]) -> str | None:
     for msg in reversed(messages):
         if isinstance(msg, dict) and msg.get("role") == "user":
+            if _is_machinery_recovery_row(msg):
+                continue
             return msg.get("display_kind")
     return None
 
@@ -67,10 +79,13 @@ def _notification_turn_without_tool_round(messages: list[dict[str, Any]]) -> boo
 
     Scans back to the turn's user row: a ``tool`` row first means the model already
     acted on the notice (mid-task, keeps the full empty-response ladder), and any
-    other user row (a steer, a recovery nudge) is the message the model is answering.
+    other user row (such as a steer) is the message the model is answering. Hidden
+    machinery recovery rows do not start a new turn or erase earlier tool work.
     """
     for msg in reversed(messages):
         if not isinstance(msg, dict):
+            continue
+        if _is_machinery_recovery_row(msg):
             continue
         if msg.get("role") == "tool":
             return False
