@@ -2,7 +2,7 @@
  * Unit tests for the reconnect scheduling and version resolution guards.
  *
  * Regression tests for the reconnect-wedge trap: startSocket() awaits
- * network I/O (fetchLatestBaileysVersion has no AbortSignal) before it
+ * network I/O (version resolution) before it
  * creates a socket, and the close handler used to re-enter it via a bare
  * `setTimeout(startSocket, ...)`. A rejection was unhandled and a stalled
  * fetch left the bridge permanently disconnected while its HTTP server
