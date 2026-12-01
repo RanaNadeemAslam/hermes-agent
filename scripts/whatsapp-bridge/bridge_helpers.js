@@ -738,11 +738,10 @@ export function createReconnectScheduler(startFn, {
 }
 
 /**
- * Version resolution guard. fetchLatestBaileysVersion() is a plain fetch to
- * raw.githubusercontent.com with no AbortSignal; a stalled connection can
- * pend forever and wedge the reconnect path (the scheduler above cannot
- * retry past an await that never settles). Bound the fetch and fall back to
- * the last known-good version, or the Baileys default before first success.
+ * Resolve the current WhatsApp Web revision, not Baileys' repository constant:
+ * the latter can lag behind revisions accepted by WhatsApp (connection 405).
+ * Bound and cancel network I/O so reconnect cannot wedge. Failed lookups must
+ * not overwrite a successfully fetched version with Baileys' bundled fallback.
  */
 export function createVersionResolver(fetchVersionFn, {
   timeoutMs = 15000,
@@ -751,16 +750,28 @@ export function createVersionResolver(fetchVersionFn, {
   let cachedVersion = null;
   return async function resolveVersion() {
     let timer = null;
+    const controller = new AbortController();
     try {
-      const { version } = await Promise.race([
-        fetchVersionFn(),
+      const result = await Promise.race([
+        fetchVersionFn({ signal: controller.signal }),
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('version fetch timed out')), timeoutMs);
+          timer = setTimeout(() => {
+            reject(new Error('version fetch timed out'));
+            controller.abort();
+          }, timeoutMs);
         }),
       ]);
+      if (result?.error || result?.isLatest === false) {
+        throw new Error(result.error?.message || 'version lookup did not return the latest revision');
+      }
+      const version = result?.version;
+      if (!Array.isArray(version) || version.length !== 3 ||
+          !version.every(part => Number.isSafeInteger(part) && part >= 0)) {
+        throw new Error('invalid WhatsApp Web version');
+      }
       cachedVersion = version;
     } catch (err) {
-      log(`⚠️  Baileys version fetch failed (${err?.message || err}); using ${cachedVersion ? 'cached version' : 'library default'}.`);
+      log(`⚠️  WhatsApp Web version fetch failed (${err?.message || err}); using ${cachedVersion ? 'cached version' : 'library default'}.`);
     } finally {
       if (timer) clearTimeout(timer);
     }

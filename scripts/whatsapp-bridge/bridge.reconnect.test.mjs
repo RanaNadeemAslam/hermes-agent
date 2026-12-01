@@ -130,4 +130,46 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   assert.match(logs[0], /network down/);
 }
 
+// Baileys returns a library-default version alongside an error instead of
+// throwing. Never let that stale fallback replace a successfully fetched version.
+{
+  const logs = [];
+  let calls = 0;
+  const resolveVersion = createVersionResolver(async () => {
+    calls += 1;
+    if (calls === 1) return { version: [2, 3000, 99], isLatest: true };
+    return {
+      version: [2, 3000, 1], isLatest: false,
+      error: { message: 'Could not find client revision' },
+    };
+  }, { log: line => logs.push(line) });
+  assert.deepEqual(await resolveVersion(), [2, 3000, 99]);
+  assert.deepEqual(await resolveVersion(), [2, 3000, 99]);
+  assert.match(logs[0], /Could not find client revision/);
+}
+
+// Reject invalid or explicitly non-latest results before caching them.
+for (const result of [
+  { version: [2, 3000, 1], isLatest: false },
+  { version: null },
+  { version: [2, 3000] },
+  { version: [2, 3000, '99'] },
+  { version: [2, 3000, NaN] },
+  { version: [2, 3000, -1] },
+]) {
+  const resolveVersion = createVersionResolver(async () => result, { log: () => {} });
+  assert.equal(await resolveVersion(), null);
+}
+
+// The timeout cancels the underlying fetch, not only the caller's await.
+{
+  let signal;
+  const resolveVersion = createVersionResolver(options => {
+    signal = options.signal;
+    return new Promise(() => {});
+  }, { timeoutMs: 20, log: () => {} });
+  assert.equal(await resolveVersion(), null);
+  assert.equal(signal.aborted, true);
+}
+
 console.log('bridge.reconnect.test.mjs: all assertions passed');
