@@ -28,6 +28,8 @@ Teams delivers @mentions as regular messages with `<at>BotName</at>` tags, which
 
 Without resource-specific consent (RSC) Teams only delivers messages that @mention the bot, so no filtering is needed. Once the app manifest grants `ChannelMessage.Read.Group` or `ChatMessage.Read.Chat`, Teams delivers **every** message in the conversation — set `require_mention: true` (or `TEAMS_REQUIRE_MENTION=true`) so the bot only answers channel/group-chat messages that @mention it or reply to one of its own messages. Personal chats are never gated, and a gated message is dropped before its attachments are downloaded.
 
+Native replies, inline `messageReference` quotes, and `<quoted messageId="…"/>` quotes are verified against successful bot-send receipts. Receipts persist in the transport owner profile’s `plugin-data/teams-platform/sent-receipts.db`, scoped by tenant, bot application, and conversation, without message bodies or automatic expiry. Restarting the gateway or sending more messages does not invalidate recorded receipts. Messages sent before receipt tracking was installed, or while storage was unavailable, remain unverified and require an explicit bot mention. Claimed quote authors and metadata URLs are never used as proof or fetched.
+
 ---
 
 For source or local installs, include the Teams extra so the bundled adapter can
