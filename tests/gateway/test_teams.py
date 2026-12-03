@@ -471,9 +471,6 @@ class TestTeamsMessageHandling:
     @pytest.mark.anyio
     async def test_aad_user_route_survives_conversation_changes(self, monkeypatch):
         from gateway.profile_routing import parse_profile_routes
-        # Routing tests use the supplied interpreter, without bootstrap recovery or activation.
-        monkeypatch.setattr("pm.environments.activate_dependencies", lambda root: None)
-        monkeypatch.setattr("hermes_cli._early_recovery.restore_interrupted_pull", lambda root: False)
         from gateway.run import GatewayRunner
 
         routes = parse_profile_routes([

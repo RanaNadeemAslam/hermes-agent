@@ -250,6 +250,8 @@ async def _standalone_send(
         logger.debug("Teams standalone send raised", exc_info=not (shown := describe_proxy_error(e, env_proxy_for_redaction(token_url, activities_url, trust_env=gateway_trust_env()))))
         # the text may echo the proxy URL
         return send_error(f"Teams standalone send failed: {shown or e}", nothing_sent=request_never_left(e))
+    finally:
+        receipts.close()
 
 
 # SDK module → names rebound into this module's globals by check_teams_requirements().
@@ -404,7 +406,9 @@ class TeamsAdapter(BasePlatformAdapter):
              "TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET, and TEAMS_TENANT_ID are all required")):
             if failed:
                 self._set_fatal_error(code, message, retryable=False)
+                self._sent_receipts.close()
                 return False
+        self._sent_receipts.open()
         try:
             # aiohttp app first — the bridge adapter wires SDK routes into it.
             # Set up aiohttp app first — the bridge adapter wires SDK routes into it. client_max_size: Bot
@@ -442,16 +446,20 @@ class TeamsAdapter(BasePlatformAdapter):
                     self._host or "* (all interfaces, IPv4+IPv6)", self._port, _WEBHOOK_PATH)
             return True
         except Exception as e:
+            self._sent_receipts.close()
             self._set_fatal_error("CONNECT_FAILED", f"Teams connection failed: {e}", retryable=True)
             logger.error("[teams] Failed to connect: %s", e, exc_info=True)
             return False
 
     async def disconnect(self) -> None:
         self._running = False
-        if self._runner:
-            await self._runner.cleanup()
-        self._runner = self._app = None
-        self._mark_disconnected()
+        try:
+            if self._runner:
+                await self._runner.cleanup()
+        finally:
+            self._sent_receipts.close()
+            self._runner = self._app = None
+            self._mark_disconnected()
         logger.info("[teams] Disconnected")
 
     async def _get_botframework_token(self) -> str:
