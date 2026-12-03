@@ -25,11 +25,11 @@ def _activity_id(value: Any) -> str | None:
     return value
 
 
-_CHANNEL_KEY = re.compile(r"(19:[A-Za-z0-9_-]{1,256}@thread\.tacv2)(?:;messageid=([0-9]{1,128}))?")
+_CHANNEL_KEY = re.compile(r"(19:[A-Za-z0-9_-]{1,256}@thread\.(?:tacv2|skype))(?:;messageid=([0-9]{1,128}))?")
 
 
 def receipt_key(chat: Any) -> str | None:
-    """Canonicalize only modern channel threads; other conversation keys remain exact."""
+    """Canonicalize recognized channel threads; other conversation keys remain exact."""
     if not isinstance(chat, str) or not chat or len(chat) > 2048:
         return None
     if any(character.isspace() for character in chat) or "%" in chat:
@@ -38,22 +38,22 @@ def receipt_key(chat: Any) -> str | None:
     if match:
         root = match[2]
         return match[1] if root is None or root.strip("0") else None
-    if ";" in chat or "@thread.tacv2" in chat:
+    if ";" in chat or any(namespace in chat for namespace in ("@thread.tacv2", "@thread.skype")):
         return None
     return chat
 
 
 def _initialize_receipts(db: sqlite3.Connection) -> None:
-    db.execute("PRAGMA busy_timeout=0")
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS sent (tenant TEXT, bot TEXT, chat TEXT, activity TEXT, "
                    "PRIMARY KEY (tenant, bot, chat, activity)) WITHOUT ROWID")
         db.execute("CREATE TABLE IF NOT EXISTS receipt_migrations (name TEXT PRIMARY KEY)")
-        migration = "modern-channel-keys-v1"
+        migration = "channel-keys-v2"
         if db.execute("SELECT 1 FROM receipt_migrations WHERE name=?", (migration,)).fetchone():
             return
-        rows = db.execute("SELECT tenant, bot, chat, activity FROM sent WHERE chat LIKE '19:%@thread.tacv2;%'")
+        rows = db.execute("SELECT tenant, bot, chat, activity FROM sent "
+                          "WHERE chat LIKE '19:%@thread.tacv2;%' OR chat LIKE '19:%@thread.skype;%'").fetchall()
         for tenant, bot, chat, activity in rows:
             canonical = receipt_key(chat)
             if canonical is not None and canonical != chat:
@@ -88,6 +88,7 @@ class SentReceipts:
             try:
                 db = self._owner_context.run(self._open_owned)
                 _initialize_receipts(db)
+                db.execute("PRAGMA busy_timeout=0")
                 self._db = db
             except (OSError, sqlite3.Error):
                 if db is not None:

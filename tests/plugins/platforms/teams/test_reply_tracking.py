@@ -245,21 +245,23 @@ async def test_channel_thread_public_send_to_inbound(make_adapter):
 
 
 CHANNEL = "19:channel-a@thread.tacv2"
+LEGACY_CHANNEL = "19:channel-a@thread.skype"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("channel", [CHANNEL, LEGACY_CHANNEL])
 @pytest.mark.parametrize("kind", ["native", "attachment", "quote"])
 @pytest.mark.parametrize("recreated", [False, True])
-async def test_channel_forms_preserve_routing(make_adapter, kind, recreated):
+async def test_channel_forms_preserve_routing(make_adapter, kind, recreated, channel):
     """Synthetic fixture follows the installed SDK's ;messageid= thread shape."""
     adapter = make_adapter()
     adapter._app.send.return_value = NS(id="123")
-    assert (await adapter.send(CHANNEL, "answer")).success
-    adapter._app.send.assert_awaited_once_with(CHANNEL, "answer")
+    assert (await adapter.send(channel, "answer")).success
+    adapter._app.send.assert_awaited_once_with(channel, "answer")
     if recreated:
         await adapter.disconnect()
         adapter = make_adapter()
-    chat = CHANNEL + ";messageid=123"
+    chat = channel + ";messageid=123"
     ctx = incoming(kind, target="123", chat=chat)
     ctx.activity.conversation.conversation_type = "channel"
     await adapter._on_message(ctx)
@@ -269,23 +271,25 @@ async def test_channel_forms_preserve_routing(make_adapter, kind, recreated):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ["channel", "tenant", "bot", "owner"])
-async def test_populated_foreign_receipts_do_not_admit(make_adapter, monkeypatch, tmp_path, scope):
+@pytest.mark.parametrize("channel", [CHANNEL, LEGACY_CHANNEL])
+@pytest.mark.parametrize("scope", ["channel", "tenant", "bot", "owner", "namespace"])
+async def test_populated_foreign_receipts_do_not_admit(make_adapter, monkeypatch, tmp_path, scope, channel):
     foreign_home = tmp_path / "foreign"
     if scope == "owner":
         monkeypatch.setenv("HERMES_HOME", str(foreign_home))
     extras = {"tenant": {"tenant_id": "foreign"}, "bot": {"client_id": "foreign"}}.get(scope, {})
     foreign = make_adapter(**extras)
     foreign._app.send.return_value = NS(id="123")
-    chat = "19:channel-b@thread.tacv2" if scope == "channel" else CHANNEL
+    namespace_peer = LEGACY_CHANNEL if channel == CHANNEL else CHANNEL
+    chat = {"channel": channel.replace("channel-a", "channel-b"), "namespace": namespace_peer}.get(scope, channel)
     assert (await foreign.send(chat, "foreign answer")).success
     assert foreign._sent_receipts.contains(extras.get("tenant_id", "tenant"), chat, "123")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "owner"))
     target = make_adapter()
     target._app.send.return_value = NS(id="456")
-    assert (await target.send(CHANNEL, "own unrelated answer")).success
+    assert (await target.send(channel, "own unrelated answer")).success
     target._cache_attachment = AsyncMock(side_effect=AssertionError("must gate before attachment"))
-    ctx = incoming(target="123", chat=CHANNEL + ";messageid=123")
+    ctx = incoming(target="123", chat=channel + ";messageid=123")
     ctx.activity.conversation.conversation_type = "channel"
     ctx.activity.attachments = [NS(content_type="image/png", content_url="https://invalid.example/private")]
     await target._on_message(ctx)
@@ -294,6 +298,7 @@ async def test_populated_foreign_receipts_do_not_admit(make_adapter, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["tacv2", "skype"])
 @pytest.mark.parametrize("chat", [
     CHANNEL + ";messageid=", CHANNEL + ";messageid=0", CHANNEL + ";messageid=00",
     CHANNEL + ";messageid=-1", CHANNEL + ";messageid=1.0", CHANNEL + ";messageid=١٢٣",
@@ -302,12 +307,14 @@ async def test_populated_foreign_receipts_do_not_admit(make_adapter, monkeypatch
     CHANNEL + "%3bmessageid=123", CHANNEL + ";messageid=%31%32%33",
     CHANNEL + ";messageid=" + "1" * 129,
     "19:" + "a" * 257 + "@thread.tacv2;messageid=123",
-    CHANNEL + ".evil;messageid=123", "19:group@thread.skype;messageid=123",
+    CHANNEL + ".evil;messageid=123", "19:group@thread.v2;messageid=123",
 ])
-async def test_malformed_channel_keys_gate_before_attachments(make_adapter, chat):
+async def test_malformed_channel_keys_gate_before_attachments(make_adapter, chat, namespace):
+    chat = chat.replace("@thread.tacv2", "@thread." + namespace)
+    channel = CHANNEL if namespace == "tacv2" else LEGACY_CHANNEL
     adapter = make_adapter()
     adapter._app.send.return_value = NS(id="123")
-    assert (await adapter.send(CHANNEL, "answer")).success
+    assert (await adapter.send(channel, "answer")).success
     adapter._cache_attachment = AsyncMock(side_effect=AssertionError("must gate before attachment"))
     ctx = incoming(target="123", chat=chat)
     ctx.activity.conversation.conversation_type = "channel"
@@ -329,7 +336,7 @@ async def test_populated_single_tenant_contract(make_adapter, tenant, allowed):
     assert adapter.handle_message.await_count == int(allowed)
 
 
-def seed_legacy_receipts(rows):
+def seed_legacy_receipts(rows, markers=()):
     from contextlib import closing
     from plugins.plugin_storage import plugin_db
     with closing(plugin_db("teams-platform", "sent-receipts.db")) as db:
@@ -337,9 +344,13 @@ def seed_legacy_receipts(rows):
             db.execute("CREATE TABLE sent (tenant TEXT, bot TEXT, chat TEXT, activity TEXT, "
                        "PRIMARY KEY (tenant, bot, chat, activity)) WITHOUT ROWID")
             db.executemany("INSERT INTO sent VALUES (?, ?, ?, ?)", rows)
+            if markers:
+                db.execute("CREATE TABLE receipt_migrations (name TEXT PRIMARY KEY)")
+                db.executemany("INSERT INTO receipt_migrations VALUES (?)", [(name,) for name in markers])
 
 
-def test_legacy_migration_preserves_rows_and_repeats_safely(make_adapter):
+@pytest.mark.parametrize("prior_v1", [False, True])
+def test_legacy_migration_preserves_rows_and_repeats_safely(make_adapter, prior_v1):
     from contextlib import closing
     from plugins.plugin_storage import plugin_db
     original = [
@@ -347,43 +358,61 @@ def test_legacy_migration_preserves_rows_and_repeats_safely(make_adapter):
         ("tenant", "bot", CHANNEL + ";messageid=123", "123"),
         ("tenant", "bot", CHANNEL + ";messageid=123", "456"),
         ("tenant", "bot", CHANNEL + ";messageid=0", "invalid"),
-        ("tenant", "bot", "19:group@thread.skype;messageid=123", "unsupported"),
+        ("tenant", "bot", LEGACY_CHANNEL, "789"),
+        ("tenant", "bot", LEGACY_CHANNEL + ";messageid=123", "789"),
+        ("tenant", "bot", LEGACY_CHANNEL + ";messageid=123", "901"),
+        ("tenant", "bot", LEGACY_CHANNEL + ";messageid=00", "invalid-legacy"),
         ("other", "other-bot", CHANNEL + ";messageid=456", "foreign"),
+        ("other", "other-bot", LEGACY_CHANNEL + ";messageid=456", "foreign-legacy"),
     ]
-    seed_legacy_receipts(original)
+    markers = ("modern-channel-keys-v1",) if prior_v1 else ()
+    seed_legacy_receipts(original, markers)
     for _ in range(2):
         adapter = make_adapter()
         assert adapter._sent_receipts.contains("tenant", CHANNEL, "123")
         assert adapter._sent_receipts.contains("tenant", CHANNEL + ";messageid=999", "456")
+        assert adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL, "789")
+        assert adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL + ";messageid=999", "901")
         assert not adapter._sent_receipts.contains("tenant", CHANNEL, "invalid")
-        assert not adapter._sent_receipts.contains("tenant", CHANNEL + ";messageid=0", "invalid")
-        assert not adapter._sent_receipts.contains("tenant", "19:group@thread.skype;messageid=123", "unsupported")
+        assert not adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL, "invalid-legacy")
+        assert not adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL + ";messageid=00", "invalid-legacy")
         assert not adapter._sent_receipts.contains("tenant", CHANNEL, "foreign")
+        assert not adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL, "foreign-legacy")
         adapter._sent_receipts.close()
     with closing(plugin_db("teams-platform", "sent-receipts.db")) as db:
         actual = set(db.execute("SELECT tenant, bot, chat, activity FROM sent"))
         assert set(original).issubset(actual)
         assert actual - set(original) == {("tenant", "bot", CHANNEL, "456"),
-                                         ("other", "other-bot", CHANNEL, "foreign")}
-        assert db.execute("SELECT COUNT(*) FROM receipt_migrations").fetchone()[0] == 1
+                                         ("tenant", "bot", LEGACY_CHANNEL, "901"),
+                                         ("other", "other-bot", CHANNEL, "foreign"),
+                                         ("other", "other-bot", LEGACY_CHANNEL, "foreign-legacy")}
+        assert {row[0] for row in db.execute("SELECT name FROM receipt_migrations")} == set(markers) | {"channel-keys-v2"}
 
 
-def test_failed_migration_rolls_back_and_can_recover(make_adapter):
+@pytest.mark.parametrize("prior_v1", [False, True])
+def test_failed_migration_rolls_back_and_can_recover(make_adapter, prior_v1):
     from contextlib import closing
     from plugins.plugin_storage import plugin_db
-    original = [("tenant", "bot", CHANNEL + ";messageid=123", "123")]
-    seed_legacy_receipts(original)
+    original = [("tenant", "bot", CHANNEL + ";messageid=123", "123"),
+                ("tenant", "bot", LEGACY_CHANNEL + ";messageid=123", "456")]
+    markers = ("modern-channel-keys-v1",) if prior_v1 else ()
+    seed_legacy_receipts(original, markers)
     with closing(plugin_db("teams-platform", "sent-receipts.db")) as db:
         db.execute("CREATE TRIGGER refuse_canonical BEFORE INSERT ON sent WHEN NEW.chat NOT LIKE '%;%' "
                    "BEGIN SELECT RAISE(ABORT, 'synthetic migration failure'); END")
     adapter = make_adapter()
     assert not adapter._sent_receipts.contains("tenant", CHANNEL, "123")
+    assert not adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL, "456")
     with closing(plugin_db("teams-platform", "sent-receipts.db")) as db:
-        assert list(db.execute("SELECT * FROM sent")) == original
-        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='receipt_migrations'").fetchone()
+        assert set(db.execute("SELECT * FROM sent")) == set(original)
+        if prior_v1:
+            assert list(db.execute("SELECT name FROM receipt_migrations")) == [("modern-channel-keys-v1",)]
+        else:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='receipt_migrations'").fetchone()
         db.execute("DROP TRIGGER refuse_canonical")
     adapter._sent_receipts.open()
     assert adapter._sent_receipts.contains("tenant", CHANNEL, "123")
+    assert adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL, "456")
 
 
 @pytest.mark.asyncio
@@ -565,3 +594,77 @@ async def test_unscoped_home_change_cannot_redirect_reconnect(make_adapter, monk
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "owner"))
     adapter._sent_receipts.open()
     assert adapter._sent_receipts.contains("tenant", CHANNEL, "sent-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threaded_send", [False, True])
+async def test_legacy_channel_public_send_to_inbound(make_adapter, threaded_send):
+    """SDK-grounded synthetic transport fixture; no live/historical Teams claim."""
+    adapter = make_adapter()
+    base = "19:legacy-channel@thread.skype"
+    inbound = base + ";messageid=123"
+    sent_id = "456" if threaded_send else "123"
+    outbound = inbound if threaded_send else base
+    adapter._app.send.return_value = NS(id=sent_id)
+    assert (await adapter.send(outbound, "answer")).success
+    adapter._app.send.assert_awaited_once_with(outbound, "answer")
+    ctx = incoming(target=sent_id, chat=inbound)
+    ctx.activity.conversation.conversation_type = "channel"
+    await adapter._on_message(ctx)
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.await_args.args[0].source.chat_id == inbound
+    assert adapter._conv_refs[inbound] is ctx.conversation_ref
+
+
+@pytest.mark.parametrize("already_migrated", [False, True])
+def test_initialization_waits_for_writer_then_disables_busy_wait(make_adapter, monkeypatch, already_migrated):
+    """A bounded test-local thread coordinates a real transient SQLite writer lock."""
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from contextvars import copy_context
+    from threading import Event
+    from plugins.platforms.teams import reply_tracking
+
+    if already_migrated:
+        make_adapter()._sent_receipts.close()
+    real_open = reply_tracking.plugin_db
+    with closing(real_open("teams-platform", "sent-receipts.db")) as setup:
+        path = setup.execute("PRAGMA database_list").fetchone()[2]
+    helper_ready, writer_locked, initialization_started = Event(), Event(), Event()
+    observed = {}
+
+    def coordinated_open(*args):
+        db = real_open(*args)
+        observed["helper_timeout"] = db.execute("PRAGMA busy_timeout").fetchone()[0]
+
+        def trace(statement):
+            if statement == "BEGIN IMMEDIATE":
+                observed["initialization_timeout"] = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                initialization_started.set()
+
+        db.set_trace_callback(trace)
+        helper_ready.set()
+        if not writer_locked.wait(5):
+            db.close()
+            raise AssertionError("Writer coordination did not complete")
+        return db
+
+    monkeypatch.setattr(reply_tracking, "plugin_db", coordinated_open)
+    with closing(sqlite3.connect(path, timeout=0)) as writer, ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(copy_context().run, make_adapter)
+        try:
+            assert helper_ready.wait(5)
+            writer.execute("BEGIN IMMEDIATE")
+            writer_locked.set()
+            assert initialization_started.wait(5)
+            assert observed == {"helper_timeout": 5000, "initialization_timeout": 5000}
+            assert not future.done()
+        finally:
+            writer.rollback()
+            writer_locked.set()
+        adapter = future.result(timeout=10)
+    assert adapter._sent_receipts._db is not None
+    assert adapter._sent_receipts._db.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+    adapter._sent_receipts.remember(LEGACY_CHANNEL, "receipt-after-wait")
+    assert adapter._sent_receipts.contains("tenant", LEGACY_CHANNEL + ";messageid=123", "receipt-after-wait")
