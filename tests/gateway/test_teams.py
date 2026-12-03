@@ -1105,7 +1105,7 @@ class TestTeamsRequireMention:
         activity.from_.id = "29:user-123"
         activity.recipient = MagicMock()
         activity.recipient.id = f"28:{self.APP_ID}"
-        activity.conversation = MagicMock(conversation_type=conversation_type, tenant_id="t")
+        activity.conversation = MagicMock(conversation_type=conversation_type, tenant_id="tenant")
         activity.conversation.id = "19:conv@thread.v2"
         activity.conversation.name = "Conv"
         att = MagicMock(content_type="image/png")
@@ -1135,7 +1135,8 @@ class TestTeamsRequireMention:
         self, conversation_type, kwargs, dispatched,
     ):
         adapter = self._make_adapter(require_mention=True)
-        adapter._sent_ids.append("bot-msg-1")
+        adapter._app.send = AsyncMock(return_value=SimpleNamespace(id="bot-msg-1"))
+        await adapter.send("19:conv@thread.v2", "bot answer")
         ctx = MagicMock()
         ctx.activity = self._activity(conversation_type, **kwargs)
         await adapter._on_message(ctx)

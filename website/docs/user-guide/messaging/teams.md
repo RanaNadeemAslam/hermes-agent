@@ -28,6 +28,15 @@ Teams delivers @mentions as regular messages with `<at>BotName</at>` tags, which
 
 Without resource-specific consent (RSC) Teams only delivers messages that @mention the bot, so no filtering is needed. Once the app manifest grants `ChannelMessage.Read.Group` or `ChatMessage.Read.Chat`, Teams delivers **every** message in the conversation — set `require_mention: true` (or `TEAMS_REQUIRE_MENTION=true`) so the bot only answers channel/group-chat messages that @mention it or reply to one of its own messages. Personal chats are never gated, and a gated message is dropped before its attachments are downloaded.
 
+Native replies, inline `messageReference` quotes, and `<quoted messageId="…"/>` quotes are verified against successful bot-send receipts. Receipts persist in the transport owner profile’s `plugin-data/teams-platform/sent-receipts.db`, scoped by tenant, bot application, and conversation, without message bodies or automatic expiry. Restarting the gateway or sending more messages does not invalidate recorded receipts. Messages sent before receipt tracking was installed, or while storage was unavailable, remain unverified and require an explicit bot mention. Claimed quote authors and metadata URLs are never used as proof or fetched.
+
+Receipt lookup uses a single-tenant contract: an explicit inbound tenant must match the configured send tenant. After authenticated SDK intake, a missing or empty tenant uses the configured tenant. Native mentions keep their existing behavior. Recognized channel IDs (`19:…@thread.tacv2` and `19:…@thread.skype`) with one positive ASCII decimal `;messageid=` suffix share the same channel receipt key; the original threaded ID still drives routing and session identity. Malformed suffixes are ineligible. The `channel-keys-v2` upgrade copies existing recognized threaded receipts transactionally to the corresponding channel key, including stores already marked `modern-channel-keys-v1`. It retains all original rows, prior markers, tenant/application boundaries, and distinct `skype`/`tacv2` namespaces. It does not reconstruct receipts for previously unrecorded sends.
+
+A live adapter retains its transport owner's helper-opened store across routed turns, closes it on disconnect, and reopens in the captured owner context on reconnect. If an unscoped process-home change makes that owner context unavailable, reopening fails closed. Standalone delivery records in the calling profile whose configuration supplies the credentials; discovering another transport owner or sharing receipts across separately configured profiles is unsupported.
+
+The store reuses one connection with zero steady-state SQLite busy waiting and no retry loop. Contention fails closed for admission; recording failure after delivery never triggers a resend. Startup/reconnection still use the shared helper synchronously and may incur its existing initialization waits. Ordinary disk I/O remains synchronous; this does not promise a hard end-to-end latency bound.
+
+
 ---
 
 For source or local installs, include the Teams extra so the bundled adapter can

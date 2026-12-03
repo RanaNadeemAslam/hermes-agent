@@ -20,7 +20,6 @@ import logging
 import re
 import sys
 import uuid
-from collections import deque
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
@@ -66,6 +65,8 @@ from gateway.platforms._shared import (
     coerce_port, extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
     request_never_left, seed_extra_from_env as _seed_extra_from_env, send_error
 )
+
+from plugins.platforms.teams.reply_tracking import SentReceipts, is_message_reference, reply_reference
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +213,7 @@ async def _standalone_send(
         (not AIOHTTP_AVAILABLE, "aiohttp not installed")):
         if failed:
             return send_error(f"Teams standalone send: {error}", nothing_sent=True)
+    receipts = SentReceipts(tenant_id, client_id)
     token_url, token_form = _bf_token_request(tenant_id, client_id, client_secret)
     activities_url = f"{service_url}v3/conversations/{chat_id}/activities"
     try:
@@ -240,6 +242,7 @@ async def _standalone_send(
                     body = await send_resp.text()
                     return send_error(f"Teams standalone send: activity post failed ({send_resp.status}): {body[:300]}")
                 send_payload = await send_resp.json()
+        receipts.remember(chat_id, send_payload.get("id"))
         return {"success": True, "message_id": send_payload.get("id")}
     except asyncio.CancelledError:
         raise
@@ -247,6 +250,8 @@ async def _standalone_send(
         logger.debug("Teams standalone send raised", exc_info=not (shown := describe_proxy_error(e, env_proxy_for_redaction(token_url, activities_url, trust_env=gateway_trust_env()))))
         # the text may echo the proxy URL
         return send_error(f"Teams standalone send failed: {shown or e}", nothing_sent=request_never_left(e))
+    finally:
+        receipts.close()
 
 
 # SDK module → names rebound into this module's globals by check_teams_requirements().
@@ -373,8 +378,7 @@ class TeamsAdapter(BasePlatformAdapter):
         # chat_id → ConversationReference so proactive cards use the right conversation type.
         self._conv_refs: dict[str, Any] = {}
         self._require_mention: bool = self._parse_require_mention(config)
-        # Outbound activity ids (bounded) so require_mention can exempt replies to our own messages.
-        self._sent_ids: deque = deque(maxlen=500)
+        self._sent_receipts = SentReceipts(self._tenant_id, self._client_id)
         # prompt id → (command preview, reason) for the resolved card; button data carries only the id,
         # because a copy per button can push a long non-ASCII command past Teams' ~28 KB card cap.
         self._approval_previews: dict[str, tuple[str, str]] = {}
@@ -402,7 +406,9 @@ class TeamsAdapter(BasePlatformAdapter):
              "TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET, and TEAMS_TENANT_ID are all required")):
             if failed:
                 self._set_fatal_error(code, message, retryable=False)
+                self._sent_receipts.close()
                 return False
+        self._sent_receipts.open()
         try:
             # aiohttp app first — the bridge adapter wires SDK routes into it.
             # Set up aiohttp app first — the bridge adapter wires SDK routes into it. client_max_size: Bot
@@ -440,16 +446,20 @@ class TeamsAdapter(BasePlatformAdapter):
                     self._host or "* (all interfaces, IPv4+IPv6)", self._port, _WEBHOOK_PATH)
             return True
         except Exception as e:
+            self._sent_receipts.close()
             self._set_fatal_error("CONNECT_FAILED", f"Teams connection failed: {e}", retryable=True)
             logger.error("[teams] Failed to connect: %s", e, exc_info=True)
             return False
 
     async def disconnect(self) -> None:
         self._running = False
-        if self._runner:
-            await self._runner.cleanup()
-        self._runner = self._app = None
-        self._mark_disconnected()
+        try:
+            if self._runner:
+                await self._runner.cleanup()
+        finally:
+            self._sent_receipts.close()
+            self._runner = self._app = None
+            self._mark_disconnected()
         logger.info("[teams] Disconnected")
 
     async def _get_botframework_token(self) -> str:
@@ -516,7 +526,10 @@ class TeamsAdapter(BasePlatformAdapter):
             # RSC-delivered history: every channel/groupChat message arrives. Keep the ones that
             # @mention the bot or reply to one of its own messages; drop the rest BEFORE the
             # attachment loop so a gated post never downloads anything onto the host.
-            if not self._activity_mentions_bot(activity, bot_ids, text) and getattr(activity, "reply_to_id", None) not in self._sent_ids:
+            reference = reply_reference(activity)
+            reply_to_bot = reference is not None and self._sent_receipts.contains(
+                getattr(conv, "tenant_id", None) or self._tenant_id, conv_id, reference.activity_id)
+            if not self._activity_mentions_bot(activity, bot_ids, text) and not reply_to_bot:
                 logger.debug("[teams] Dropping non-personal message without a bot mention (chat=%s, msg=%s)", conv_id, msg_id)
                 return
         if "<at>" in text:  # strip the <at>BotName</at> tags Teams prepends for @mentions
@@ -555,6 +568,8 @@ class TeamsAdapter(BasePlatformAdapter):
 
     async def _cache_attachment(self, att: Any) -> Optional[tuple]:
         """Download + cache one inbound attachment → ``(path, media_type, kind)`` or ``None``."""
+        if is_message_reference(att):
+            return None
         content_url = getattr(att, "content_url", None)
         content_type = (getattr(att, "content_type", None) or "").lower()
         att_name = getattr(att, "name", None) or ""
@@ -623,14 +638,11 @@ class TeamsAdapter(BasePlatformAdapter):
             result = await self._app.activity_sender.send(activity, conv_ref)
         else:
             result = await self._app.send(chat_id, fallback)
-        self._remember_sent(result)
+        self._remember_sent(chat_id, result)
         return result
 
-    def _remember_sent(self, result: Any) -> None:
-        """Track an outbound activity id (bounded deque) for the require_mention reply exemption."""
-        sent_id = getattr(result, "id", None)
-        if isinstance(sent_id, str) and sent_id:
-            self._sent_ids.append(sent_id)
+    def _remember_sent(self, chat_id: str, result: Any) -> None:
+        self._sent_receipts.remember(chat_id, getattr(result, "id", None))
 
     @staticmethod
     def _invoke_message(text: str) -> InvokeResponse[AdaptiveCardActionMessageResponse]:
@@ -750,7 +762,7 @@ class TeamsAdapter(BasePlatformAdapter):
                 else:
                     result = await self._app.send(chat_id, chunk)
                 last_message_id = getattr(result, "id", None)
-                self._remember_sent(result)
+                self._remember_sent(chat_id, result)
             except Exception as e:  # the SDK's httpx client reads HTTPS_PROXY: the text may echo it
                 return SendResult(success=False, error=describe_proxy_error(e, env_proxy_for_redaction(*_TEAMS_SDK_URLS)) or str(e), retryable=True)
         return SendResult(success=True, message_id=last_message_id)
